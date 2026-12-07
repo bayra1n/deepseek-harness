@@ -3,8 +3,12 @@
 # link-compat.*, gate files). That repo is either a FORK of deepseek-ai/deepseek-harness (public: its `master` is synced
 # by the Portal with "Sync fork") or a PRIVATE repo whose `master` the mirror job below keeps equal to upstream;
 # `ref` (default master, upstream's default branch; the Portal passes the synced full sha) is checked out from this same repo and built. No upstream clone.
-# Builds in the Termux aarch64 container on a native arm64 runner, uploads the tarball + manifest as an artifact,
-# then delivers both to the phone over Tailscale + ssh (the phone's forced command: receive / receive-manifest).
+# Builds in the Termux aarch64 container on a native arm64 runner, stages the tarball as a DRAFT release asset (visible
+# only with write access; removed again in this job), and has the phone PULL it from GitHub's CDN (the tailnet path from
+# a runner to the phone is often a slow relay); over Tailscale + ssh go only the small commands (the phone's forced
+# command: fetch / receive-manifest / install-status), and the tarball itself only as the fallback (receive). The job
+# then waits for the phone's install (its gates and the switch) and ends with its outcome. A release that did not reach
+# the phone is kept as the dsh-release artifact instead.
 #
 # Secrets: TS_OAUTH_CLIENT_ID + TS_OAUTH_SECRET (or TS_AUTHKEY), PHONE_SSH_KEY, PHONE_KNOWN_HOSTS (secret or var).
 # Mirror mode: vars UPSTREAM_REPO + MIRROR_BRANCH, secret SYNC_TOKEN.
@@ -96,6 +100,8 @@ jobs:
     needs: mirror
     if: ${{ !cancelled() && (needs.mirror.result == 'success' || needs.mirror.result == 'skipped') }}
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04-arm' }}
+    permissions:
+      contents: write   # the draft release that carries the tarball to the phone
     # private repos get 2-vCPU arm runners (public: 4)
     timeout-minutes: 300
     env:
@@ -166,6 +172,7 @@ jobs:
           (umask 077; printf '%s\n' "$PHONE_SSH_KEY" > "$RUNNER_TEMP/phone_key"; printf '%s\n' "$PHONE_KNOWN_HOSTS" > "$RUNNER_TEMP/phone_known_hosts")
 
       - name: Build in the Termux aarch64 container
+        id: build
         env:
           REF: ${{ needs.mirror.outputs.sha || inputs.ref }}
           WORK: ${{ runner.temp }}/dsh-ci
@@ -202,17 +209,31 @@ jobs:
             if [[ $line =~ ^\[ci\]\ ([0-9]+/[0-9]+\ .*)$ ]]; then report "${BASH_REMATCH[1]}"; fi
           done
 
-      - name: Upload release
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dsh-release
-          path: |
-            ${{ runner.temp }}/dsh-ci/out/dsh-*.tar.zst
-            ${{ runner.temp }}/dsh-ci/out/dsh-*.tar.zst.sha256
-            ${{ runner.temp }}/dsh-ci/out/manifest.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+      - name: Stage the release (draft)
+        id: stage
+        if: inputs.deliver
+        continue-on-error: true   # without it the phone still gets the tarball over ssh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORK: ${{ runner.temp }}/dsh-ci
+        run: |
+          set -euo pipefail
+          out=$WORK/out
+          rel=$(jq -r .release_dir "$out/manifest.json"); sha12=${rel%.ci}
+          [[ "$sha12" =~ ^[0-9a-f]{12}$ ]] || { echo "[ci] bad release_dir in manifest: $rel"; exit 1; }
+          tarball=$out/dsh-$sha12.tar.zst
+          tag="dsh-ci-$sha12-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # a draft: invisible without write access to this repo, creates no tag, and is deleted again in this job
+          rid=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f name="$tag" -F draft=true \
+            -f body="DSH build $sha12 on its way to the phone (run $GITHUB_RUN_ID); removed after delivery." --jq .id)
+          [[ "$rid" =~ ^[0-9]+$ ]] || { echo "[ci] could not create the draft release"; exit 1; }
+          echo "release_id=$rid" >> "$GITHUB_OUTPUT"
+          t0=$(date +%s)
+          aid=$(curl -fsS --retry 2 -X POST -T "$tarball" -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$(basename "$tarball")" | jq -r .id)
+          [[ "$aid" =~ ^[0-9]+$ ]] || { echo "[ci] the asset upload failed"; exit 1; }
+          echo "asset_id=$aid" >> "$GITHUB_OUTPUT"
+          echo "[ci] staged $(basename "$tarball") ($(stat -c %s "$tarball") bytes) as a draft release asset in $(( $(date +%s) - t0 )) s"
 
       - name: Upload logs
         if: always()
@@ -224,8 +245,11 @@ jobs:
           retention-days: 7
 
       - name: Deliver to the phone
+        id: deliver
         if: inputs.deliver
         env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ steps.stage.outputs.asset_id }}
           PHONE_HOST: ${{ vars.PHONE_HOST }}
           WORK: ${{ runner.temp }}/dsh-ci
           PHONE_PORT: ${{ vars.PHONE_PORT || '8022' }}
@@ -251,10 +275,75 @@ jobs:
             done
             return 255
           }
-          echo "[ci] delivering $rel ($bytes bytes, sha256 $tsha) to the phone"
-          sshp "receive $sha12 $tsha $bytes" "$tarball"
+          delivered=
+          if [ -n "$ASSET_ID" ]; then
+            # the API answers the asset with a 302 to a short-lived signed CDN URL; the phone pulls that at its own speed
+            url=$(curl -fsS -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" || true)
+            if [ -n "$url" ]; then
+              echo "::add-mask::$url"
+              (umask 077; printf '%s\n' "$url" > "$RUNNER_TEMP/fetch_url")
+              echo "[ci] the phone pulls $rel ($bytes bytes, sha256 $tsha) from GitHub"
+              if sshp "fetch $sha12 $tsha $bytes" "$RUNNER_TEMP/fetch_url"; then delivered=1; else echo "[ci] the pull failed; sending it over the tailnet instead"; fi
+              rm -f "$RUNNER_TEMP/fetch_url"
+            fi
+          fi
+          if [ -z "$delivered" ]; then
+            echo "[ci] delivering $rel ($bytes bytes, sha256 $tsha) to the phone over ssh"
+            sshp "receive $sha12 $tsha $bytes" "$tarball"
+          fi
           sshp "receive-manifest $sha12" "$out/manifest.json"
-          echo "[ci] delivered $rel"
+          echo "sha12=$sha12" >> "$GITHUB_OUTPUT"
+          echo "[ci] delivered $rel; the phone installs it now"
+
+      - name: Remove the draft release
+        if: always() && steps.stage.outputs.release_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RID: ${{ steps.stage.outputs.release_id }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$RID" && echo "[ci] draft release removed"
+
+      - name: Install on the phone
+        if: inputs.deliver && steps.deliver.outcome == 'success'
+        timeout-minutes: 150
+        env:
+          PHONE_HOST: ${{ vars.PHONE_HOST }}
+          PHONE_PORT: ${{ vars.PHONE_PORT || '8022' }}
+          PHONE_USER: ${{ vars.PHONE_USER || 'u' }}
+          SHA12: ${{ steps.deliver.outputs.sha12 }}
+        run: |
+          set -uo pipefail
+          # the phone verifies the bundle against itself, runs its gates and switches; this step ends with that outcome
+          prev= lost=0
+          while :; do
+            s=$(timeout 60 ssh -p "$PHONE_PORT" -i "$RUNNER_TEMP/phone_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/phone_known_hosts" -o ConnectTimeout=20 \
+              "$PHONE_USER@$PHONE_HOST" "install-status $SHA12" </dev/null 2>/dev/null) || s=
+            if [ -z "$s" ]; then
+              lost=$((lost + 1)); [ "$lost" -lt 15 ] || { echo "[ci] FAIL: no answer from the phone for 5 minutes"; exit 1; }
+              sleep 20; continue
+            fi
+            lost=0
+            [ "$s" = "$prev" ] || { echo "[phone] $s"; prev=$s; }
+            case "$s" in
+              live\ *) echo "[ci] LIVE on the phone: ${s#live }"; exit 0 ;;
+              failed\ *) echo "[ci] FAIL: the phone did not install it: ${s#failed }"; exit 1 ;;
+            esac
+            sleep 20
+          done
+
+      - name: Upload release
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (!inputs.deliver || steps.deliver.outcome != 'success') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-release
+          path: |
+            ${{ runner.temp }}/dsh-ci/out/dsh-*.tar.zst
+            ${{ runner.temp }}/dsh-ci/out/dsh-*.tar.zst.sha256
+            ${{ runner.temp }}/dsh-ci/out/manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
       - name: Remove the ssh key
         if: always()
