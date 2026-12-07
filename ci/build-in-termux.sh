@@ -53,7 +53,8 @@ RUN_SNAPSHOT=${RUN_SNAPSHOT:-1}
 ZSTD_LEVEL=${ZSTD_LEVEL:-12}
 RUN_URL=${RUN_URL:-}
 NODE_SHA256=${NODE_SHA256:-}
-NODE_DEB_URLS=${NODE_DEB_URLS:-https://termux.librehat.com/apt/termux-main/pool/main/n/nodejs-lts/nodejs-lts_{v}_aarch64.deb}
+# quoted: an unquoted {v} would close the ${...} early (the URL became nodejs-lts_{v_aarch64.deb}, a 404)
+NODE_DEB_URLS=${NODE_DEB_URLS:-"https://termux.librehat.com/apt/termux-main/pool/main/n/nodejs-lts/nodejs-lts_{v}_aarch64.deb"}
 
 export PREFIX=${PREFIX:-/data/data/com.termux/files/usr} HOME=${HOME:-/data/data/com.termux/files/home}
 export PATH="$HOME/.local/bin:$PREFIX/bin:$PATH" TMPDIR="$PREFIX/tmp" COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -108,7 +109,7 @@ if [ -n "$NODE_VERSION" ]; then
   elif [ -n "$NODE_SHA256" ] && fetch_node_deb "$TMPDIR/nodejs-lts_${NODE_VERSION}_aarch64.deb"; then
        NODE_PKG="$TMPDIR/nodejs-lts_${NODE_VERSION}_aarch64.deb"
   elif [ "${ALLOW_NODE_MISMATCH:-}" = 1 ]; then echo "node: WARNING $NODE_VERSION unavailable (repo: $cand); building with $cand (ALLOW_NODE_MISMATCH=1)"
-  else die "node $NODE_VERSION (the phone's) is not in the Termux repo any more (it ships $cand) and neither termux/debs/$(basename "$deb") nor NODE_DEB_URLS (with NODE_SHA256) gave it. Upgrade nodejs-lts on the phone, vendor the deb, or set ALLOW_NODE_MISMATCH=1"
+  else die "node $NODE_VERSION (the phone's) is not in the Termux repo any more (it ships $cand) and neither termux/debs/$(basename "$deb") nor NODE_DEB_URLS (with NODE_SHA256) gave it. Sync again in the Portal (it ships the phone's own deb in termux/debs/; see its \"node deb:\" line), upgrade nodejs-lts on the phone, or set ALLOW_NODE_MISMATCH=1"
   fi
 fi
 # shellcheck disable=SC2086
