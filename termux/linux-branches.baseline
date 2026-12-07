@@ -1,0 +1,22 @@
+native/system/packages/entry/src/flock.ts	if (platform !== 'linux' && platform !== 'darwin') {
+native/system/packages/entry/src/flock.ts	if (platform === 'linux') {
+packages/api/workspace-controller/src/default-directory.ts	case 'linux':
+packages/api/workspace-controller/src/default-directory.ts	if (directory === '' || (platform === 'linux' && paths.normalize(directory) === (internals.home ?? homedir()))) {
+packages/host/directory-picker-auto/src/resolve.ts	if (facts.platform !== 'linux' || !facts.linuxChooser) return 'browse'
+packages/host/directory-picker-native/src/native-picker.ts	if (platform === 'linux') {
+packages/host/open-in-app/src/icons.ts	if (completed.platform === 'linux') {
+packages/host/open-in-app/src/resolver.ts	return platform === 'darwin' || platform === 'win32' || platform === 'linux'
+packages/ssh/ssh/src/helper.ts	if (process.platform !== 'linux' && process.platform !== 'darwin') throw new Error('SSH helper requires a POSIX host')
+packages/ssh/ssh/src/index.ts	if (process.platform !== 'linux' && process.platform !== 'darwin') throw new Error('SSH runtime requires a POSIX client')
+packages/subprocess/subprocess-local/src/index.ts	if (platform === 'linux') {
+packages/subprocess/subprocess-local/src/process-inspector.ts	if (platform === 'linux' || platform === 'android') return new LinuxProcessInspector(arch, internals)
+packages/subprocess/subprocess-local/src/spawn.ts	if (directSettled && (platform === 'linux' || platform === 'android')) {
+packages/subprocess/subprocess-local/src/terminal.ts	else if (this.exited && this.managedOwner === undefined && (this.platform === 'linux' || this.platform === 'android') && observed.complete === true && root === undefined) {
+packages/util/native-command/src/file-applications.ts	if (platform === 'linux' && nativeFileManager(internals) === 'explorer') {
+packages/util/native-command/src/file-applications.ts	if (target.platform === 'linux') await run('gio', ['launch', application, path], signal, 'hidden')
+packages/util/native-command/src/file-applications.ts	if (target.platform === 'linux') return linuxFileApplications(path, signal, run, internals.env ?? process.env)
+packages/util/native-command/src/path-opener.ts	const wsl = platform === 'linux' && isWsl(internals)
+packages/util/native-command/src/path-opener.ts	if (platform !== 'linux') return false
+packages/util/native-command/src/path-opener.ts	if (platform === 'linux') {
+packages/util/native-command/src/path-opener.ts	if (platform === 'win32' || (platform === 'linux' && isWsl(internals))) return 'explorer'
+packages/util/native-command/src/path-opener.ts	return platform === 'linux' ? 'directory' : null

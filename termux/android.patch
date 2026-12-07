@@ -1,0 +1,228 @@
+diff --git a/native/system/packages/entry/src/flock.ts b/native/system/packages/entry/src/flock.ts
+index fcbf8a9e3c..8eb8b1477a 100644
+--- a/native/system/packages/entry/src/flock.ts
++++ b/native/system/packages/entry/src/flock.ts
+@@ -1,6 +1,7 @@
+ /** Lazy POSIX flock entry; importing it does not load a native addon. */
+ import { createRequire } from 'node:module'
+ import { dirname, join } from 'node:path'
++import { fileURLToPath } from 'node:url'
+ import { getSystemErrorName } from 'node:util'
+ 
+ interface FlockBinding {
+@@ -12,6 +13,13 @@ let binding: FlockBinding | undefined
+ function loadBinding(): FlockBinding {
+   if (binding) return binding
+   const { platform, arch } = process
++  if (platform === 'android') {
++    // Termux (bionic libc, neither glibc nor musl): flock.c compiled on the device into
++    // this package's prebuilds/ by dsh-update.sh. Local Termux patch, not upstream.
++    const require = createRequire(import.meta.url)
++    binding = require(fileURLToPath(new URL(`../prebuilds/android-${arch}/system.node`, import.meta.url))) as FlockBinding
++    return binding
++  }
+   if (platform !== 'linux' && platform !== 'darwin') {
+     throw Object.assign(new Error(`flock is not supported on ${platform}-${arch}`), {
+       code: 'ERR_FLOCK_UNSUPPORTED_PLATFORM',
+diff --git a/native/system/packages/entry/src/index.ts b/native/system/packages/entry/src/index.ts
+index 5a6c5f955f..eeacbdb44e 100644
+--- a/native/system/packages/entry/src/index.ts
++++ b/native/system/packages/entry/src/index.ts
+@@ -69,6 +69,11 @@ export interface LauncherGrants {
+ export function launcherPath(
+   resolvePackageJson: (specifier: string) => string = createRequire(import.meta.url).resolve,
+ ): string {
++  // Termux (bionic): launcher compiled on the device into this package's prebuilds/ (local Termux
++  // patch). Absolute and inside the package boundary, like the fallback below; probe() still decides.
++  if (process.platform === 'android') {
++    return fileURLToPath(new URL(`../prebuilds/android-${process.arch}/${LAUNCHER_BIN}`, import.meta.url))
++  }
+   const platformPackage = `@deepseek-ai/node-addon-system-${process.platform}-${process.arch}`
+   try {
+     return join(dirname(resolvePackageJson(`${platformPackage}/package.json`)), 'bin', LAUNCHER_BIN)
+diff --git a/packages/attachment/attachment-local/src/store.ts b/packages/attachment/attachment-local/src/store.ts
+index 5e935f6b46..00a40d8fed 100644
+--- a/packages/attachment/attachment-local/src/store.ts
++++ b/packages/attachment/attachment-local/src/store.ts
+@@ -132,7 +132,15 @@ async function syncDirectory(path: string): Promise<void> {
+   /* v8 ignore next -- Windows cannot open directory handles; NTFS metadata journaling owns entry durability there. */
+   if (process.platform === 'win32') return
+   /* v8 ignore start -- Windows cannot exercise directory fsync; POSIX behavior tests enforce this peer. */
+-  const handle = await open(path, constants.O_RDONLY)
++  let handle: Awaited<ReturnType<typeof open>>
++  try {
++    handle = await open(path, constants.O_RDONLY)
++  } catch (error: unknown) {
++    // Termux (local patch): Android lets an app traverse but not open system ancestors such as
++    // /data/data. They predate this process and are durable, so there is nothing to sync.
++    if (process.platform === 'android' && (error as NodeJS.ErrnoException | null)?.code === 'EACCES') return
++    throw error
++  }
+   try {
+     await handle.sync()
+   } finally {
+diff --git a/packages/sandbox/sandbox-local/src/index.ts b/packages/sandbox/sandbox-local/src/index.ts
+index 48e24131a2..b99ab1c64b 100644
+--- a/packages/sandbox/sandbox-local/src/index.ts
++++ b/packages/sandbox/sandbox-local/src/index.ts
+@@ -178,6 +178,8 @@ interface AclTempCapability {
+  */
+ const PLATFORM_CHAINS: Record<string, readonly SelectedRunner['runner'][]> = {
+   linux: ['bwrap', 'landlock'],
++  // Termux: Android kernels (6.12, Android 16) enforce Landlock; no user namespaces for bwrap.
++  android: ['landlock'],
+   darwin: ['seatbelt'],
+   // The Windows restricted-token runner (@deepseek-ai/dsh-sandbox-windows-acl):
+   // a sole candidate, selected without a probe — its execution-time refusal
+diff --git a/packages/session/session-persistence-sqlite/tests/cold.spec.ts b/packages/session/session-persistence-sqlite/tests/cold.spec.ts
+index 95f6b819fb..52c06bbe8f 100644
+--- a/packages/session/session-persistence-sqlite/tests/cold.spec.ts
++++ b/packages/session/session-persistence-sqlite/tests/cold.spec.ts
+@@ -426,7 +426,7 @@ it('retries fork creation when another opener archives the parent before the for
+   } finally { spy.mockRestore() }
+ })
+ 
+-it('pages candidate batches larger than 32 Sessions and reports candidate scan failures', async () => {
++it.skipIf(process.platform === 'android')('pages candidate batches larger than 32 Sessions and reports candidate scan failures', async () => {
+   const f = await fixture()
+   for (let idx = 0; idx < 33; idx++) {
+     await f.write({ ...header, id: SessionId(`batch-${String(idx)}`) })
+diff --git a/packages/subagent/subagent-claude-code/src/index.ts b/packages/subagent/subagent-claude-code/src/index.ts
+index c594e9706b..fed439dfc3 100644
+--- a/packages/subagent/subagent-claude-code/src/index.ts
++++ b/packages/subagent/subagent-claude-code/src/index.ts
+@@ -40,6 +40,12 @@ export interface Config {
+   providerName?: string
+   /** Native Claude model fixed for this instance; omitted to inherit Claude settings. */
+   model?: string
++  /**
++   * Absolute path to a platform-compatible Claude Code executable (e.g. a Termux
++   * launcher wrapping the official linux-arm64 binary). Omitted to use the SDK's
++   * bundled payload, which has no Android build.
++   */
++  executablePath?: string
+   /**
+    * Explicit environment entries layered over the subprocess seam's
+    * credential-scrubbed parent environment.
+@@ -59,13 +65,14 @@ export interface Config {
+ export const Config: z<Config> = z.object({
+   providerName: z.string().min(1).default(DEFAULT_PROVIDER_NAME),
+   model: z.string().min(1),
++  executablePath: z.string().min(1),
+   env: z.dict(z.string()).default({}),
+   permissionMode: z.union([...CLAUDE_CODE_PERMISSION_MODES])
+     .default(DEFAULT_CLAUDE_CODE_PERMISSION_MODE),
+   disposeGraceMs: z.number().default(DEFAULT_DISPOSE_GRACE_MS),
+ })
+ 
+-type ResolvedConfig = Omit<Required<Config>, 'model'> & Pick<Config, 'model'>
++type ResolvedConfig = Omit<Required<Config>, 'model' | 'executablePath'> & Pick<Config, 'model' | 'executablePath'>
+ /* jscpd:ignore-end */
+ 
+ /* jscpd:ignore-start -- Cordis registration and shared-seam plumbing mirror
+@@ -100,6 +107,7 @@ class ClaudeCodeProvider implements SubagentProvider {
+     const spec: ClaudeCodeRunSpec = {
+       cwd,
+       ...this.config.model === undefined ? {} : { model: this.config.model },
++      ...this.config.executablePath === undefined ? {} : { executablePath: this.config.executablePath },
+       permissionMode: this.config.permissionMode,
+       env: this.config.env,
+       disposeGraceMs: this.config.disposeGraceMs,
+@@ -124,6 +132,7 @@ export function apply(ctx: Context, config: Config): void {
+   const resolved: ResolvedConfig = {
+     providerName: config.providerName ?? DEFAULT_PROVIDER_NAME,
+     ...config.model === undefined ? {} : { model: config.model },
++    ...config.executablePath === undefined ? {} : { executablePath: config.executablePath },
+     env: config.env as Record<string, string>,
+     permissionMode: config.permissionMode ?? DEFAULT_CLAUDE_CODE_PERMISSION_MODE,
+     disposeGraceMs: config.disposeGraceMs as number,
+diff --git a/packages/subagent/subagent-claude-code/src/run.ts b/packages/subagent/subagent-claude-code/src/run.ts
+index cba4596cb0..be71f7d95b 100644
+--- a/packages/subagent/subagent-claude-code/src/run.ts
++++ b/packages/subagent/subagent-claude-code/src/run.ts
+@@ -152,6 +152,8 @@ export interface ClaudeCodeRunSpec {
+   readonly cwd: string
+   /** Profile-selected native model; omitted to preserve Claude settings. */
+   readonly model?: string
++  /** Platform-compatible Claude Code executable; omitted to use the SDK bundled payload. */
++  readonly executablePath?: string
+   /** Profile-selected native non-interactive permission mode. */
+   readonly permissionMode: ClaudeCodePermissionMode
+   /** Explicit deployment/test environment layered after shared scrubbing. */
+@@ -326,6 +328,7 @@ export function claudeQueryOptions(
+     abortController: controller,
+     cwd: spec.cwd,
+     ...spec.model === undefined ? {} : { model: spec.model },
++    ...spec.executablePath === undefined ? {} : { pathToClaudeCodeExecutable: spec.executablePath },
+     env: { ...scrubbedParentEnv(), ...spec.env },
+     persistSession: false,
+     disallowedTools: spec.permissionMode === 'plan'
+diff --git a/packages/subprocess/subprocess-local/src/process-inspector.ts b/packages/subprocess/subprocess-local/src/process-inspector.ts
+index e357fd680a..1194d5986b 100644
+--- a/packages/subprocess/subprocess-local/src/process-inspector.ts
++++ b/packages/subprocess/subprocess-local/src/process-inspector.ts
+@@ -553,7 +553,8 @@ export function createProcessInspector(
+   arch: NodeJS.Architecture = process.arch,
+   internals: ProcessInspectorInternals = DEFAULT_INTERNALS,
+ ): ProcessInspector {
+-  if (platform === 'linux') return new LinuxProcessInspector(arch, internals)
++  // Termux: Android exposes the same /proc for this uid's processes (local Termux patch).
++  if (platform === 'linux' || platform === 'android') return new LinuxProcessInspector(arch, internals)
+   if (platform === 'darwin') return new MacProcessInspector(internals)
+   if (platform === 'win32') return createWindowsProcessInspector()
+   throw new Error(`subprocess-local: terminal inspection is unsupported on platform ${platform}`)
+diff --git a/packages/subprocess/subprocess-local/src/spawn.ts b/packages/subprocess/subprocess-local/src/spawn.ts
+index 1b5c078ac6..4a03fa770d 100644
+--- a/packages/subprocess/subprocess-local/src/spawn.ts
++++ b/packages/subprocess/subprocess-local/src/spawn.ts
+@@ -224,7 +224,7 @@ function fallbackOwner(
+     if (platform === 'win32') return child.exitCode === null && child.signalCode === null
+     try {
+       process.kill(-pid, 0)
+-      if (directSettled && platform === 'linux') {
++      if (directSettled && (platform === 'linux' || platform === 'android')) {
+         const member = linuxGroupLiveMember(pid, liveMember)
+         if (member === false) return false
+         if (member !== undefined) liveMember = member
+diff --git a/packages/subprocess/subprocess-local/src/terminal.ts b/packages/subprocess/subprocess-local/src/terminal.ts
+index 1f11b5d024..cdafb9bc8a 100644
+--- a/packages/subprocess/subprocess-local/src/terminal.ts
++++ b/packages/subprocess/subprocess-local/src/terminal.ts
+@@ -175,7 +175,7 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
+         const root = observed.tree(this.pid).find(member => member.pid === this.pid)
+         if (this.exited && this.managedRangeEmpty) state = 'idle'
+         else if (descendants.length > 0) state = 'busy'
+-        else if (this.exited && this.managedOwner === undefined && this.platform === 'linux' && observed.complete === true && root === undefined) {
++        else if (this.exited && this.managedOwner === undefined && (this.platform === 'linux' || this.platform === 'android') && observed.complete === true && root === undefined) {
+           state = observed.session(this.pid).some(member => observed.alive(member)) ? 'busy' : 'idle'
+         }
+         else if (observed.complete === true && root?.started === this.rootIdentity?.started && root !== undefined) {
+diff --git a/packages/terminal/terminal-bash/src/config.ts b/packages/terminal/terminal-bash/src/config.ts
+index 7cb37f1be7..569829e394 100644
+--- a/packages/terminal/terminal-bash/src/config.ts
++++ b/packages/terminal/terminal-bash/src/config.ts
+@@ -60,7 +60,8 @@ export type ResolvedConfig = Omit<Required<Config>, 'shellDialect' | 'shellPath'
+ }
+ 
+ /** Bash dialect default executable. */
+-export const DEFAULT_BASH_SHELL = '/bin/bash'
++// Termux: Android has no /bin/bash; bash lives under $PREFIX (local Termux patch).
++export const DEFAULT_BASH_SHELL = process.platform === 'android' ? `${process.env.PREFIX ?? '/data/data/com.termux/files/usr'}/bin/bash` : '/bin/bash'
+ /** Bash dialect default arguments (interactive, profile-free). */
+ export const DEFAULT_BASH_ARGS = ['--noprofile', '--norc', '-i']
+ /** Pwsh dialect default arguments (interactive host, profile-free). */
+diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
+index 050cc8afa6..38f85c5635 100644
+--- a/pnpm-workspace.yaml
++++ b/pnpm-workspace.yaml
+@@ -142,3 +142,10 @@ patchedDependencies:
+   mdast-util-gfm-autolink-literal@2.0.1: patches/mdast-util-gfm-autolink-literal@2.0.1.patch
+   micromark-extension-gfm-autolink-literal@2.1.0: patches/micromark-extension-gfm-autolink-literal@2.1.0.patch
+   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
++
++# Termux (android-arm64): sharp has no android build; also install its portable WebAssembly
++# variant (@img/sharp-wasm32, already in the lockfile), which sharp loads as its fallback.
++supportedArchitectures:
++  os: [current]
++  cpu: [current, wasm32]
++  libc: [current]

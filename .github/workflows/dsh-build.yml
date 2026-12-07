@@ -1,0 +1,261 @@
+# DSH release build for the Termux phone. Template: the DSH Portal pushes it as .github/workflows/dsh-build.yml
+# onto the default branch `dsh-ci` of the owner's repo, next to ci/ (build scripts) and termux/ (android.patch,
+# link-compat.*, gate files). That repo is either a FORK of deepseek-ai/deepseek-harness (public: its `master` is synced
+# by the Portal with "Sync fork") or a PRIVATE repo whose `master` the mirror job below keeps equal to upstream;
+# `ref` (default master, upstream's default branch; the Portal passes the synced full sha) is checked out from this same repo and built. No upstream clone.
+# Builds in the Termux aarch64 container on a native arm64 runner, uploads the tarball + manifest as an artifact,
+# then delivers both to the phone over Tailscale + ssh (the phone's forced command: receive / receive-manifest).
+#
+# Secrets: TS_OAUTH_CLIENT_ID + TS_OAUTH_SECRET (or TS_AUTHKEY), PHONE_SSH_KEY, PHONE_KNOWN_HOSTS (secret or var).
+# Mirror mode: vars UPSTREAM_REPO + MIRROR_BRANCH, secret SYNC_TOKEN.
+# Vars (all optional): RUNNER, NODE_VERSION, NODE_SHA256, ALLOW_NODE_MISMATCH, ACCEPT_LINUX_BRANCHES, RUN_SNAPSHOT,
+#   TS_TAGS, PHONE_HOST, PHONE_PORT, PHONE_USER, PHONE_KNOWN_HOSTS.
+# The fork is PUBLIC, so are these logs: the phone's address is masked first, nothing runs under `set -x`, the key and
+# known_hosts only ever exist as umask-077 files that an always() step deletes. Only workflow_dispatch triggers it.
+name: dsh-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of this repo to build (master = the upstream mirror)
+        required: true
+        default: master
+      deliver:
+        description: Send the release to the phone after a green build
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-build
+  cancel-in-progress: false
+
+jobs:
+  # Mirror mode (vars.UPSTREAM_REPO set): this repo is NOT a fork (a private repo cannot be a fork of a public one), so
+  # GitHub's "Sync fork" does not exist. This job fetches upstream's branch and fast-forwards our copy of it, full
+  # history, nothing of ours ever on it: the same tracked backup a fork's main would be. Never forced: a diverged
+  # mirror fails here. SYNC_TOKEN (the Portal's token for this repo only) is needed because upstream's tree holds
+  # .github/workflows files, which GITHUB_TOKEN may not push; the runs that push starts are cancelled and those
+  # workflows disabled with GITHUB_TOKEN.
+  mirror:
+    if: vars.UPSTREAM_REPO != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - name: Fast-forward the upstream mirror
+        id: sync
+        env:
+          UPSTREAM: ${{ vars.UPSTREAM_REPO }}
+          BRANCH: ${{ vars.MIRROR_BRANCH || 'master' }}
+          WANT: ${{ inputs.ref }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$SYNC_TOKEN" ] || { echo "[ci] FAIL: secret SYNC_TOKEN missing (Portal: Sync)"; exit 1; }
+          [[ $UPSTREAM =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "[ci] FAIL: bad UPSTREAM_REPO"; exit 1; }
+          git init -q --bare m && cd m
+          git fetch -q --no-tags "https://github.com/$UPSTREAM" "+refs/heads/$BRANCH:refs/up"
+          head=$(git rev-parse refs/up)
+          if [[ $WANT =~ ^[0-9a-f]{40}$ ]]; then
+            git merge-base --is-ancestor "$WANT" "$head" || { echo "[ci] FAIL: $WANT is not on $UPSTREAM $BRANCH"; exit 1; }
+          else WANT=$head; fi
+          auth=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" push -q "https://github.com/$GITHUB_REPOSITORY" "$head:refs/heads/$BRANCH" \
+            || { echo "[ci] FAIL: $BRANCH here is not an ancestor of $UPSTREAM $BRANCH (diverged?); not forced"; exit 1; }
+          echo "[ci] mirror $BRANCH = $UPSTREAM@${head:0:12}; building ${WANT:0:12}"
+          echo "sha=$WANT" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Stop upstream's own workflows on the mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.sync.outputs.head }}
+        run: |
+          set -uo pipefail
+          for _ in 1 2 3 4; do
+            sleep 5
+            gh workflow list --repo "$GITHUB_REPOSITORY" --all --json id,path,state \
+              --jq '.[] | select(.path != ".github/workflows/dsh-build.yml" and .state == "active") | .id' \
+              | while read -r id; do gh workflow disable "$id" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && echo "disabled workflow $id"; done
+            gh run list --repo "$GITHUB_REPOSITORY" --commit "$HEAD_SHA" --json databaseId,workflowName,status \
+              --jq '.[] | select(.workflowName != "dsh-build" and .status != "completed") | .databaseId' \
+              | while read -r id; do gh run cancel "$id" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && echo "cancelled run $id"; done
+          done
+          exit 0
+
+  build:
+    needs: mirror
+    if: ${{ !cancelled() && (needs.mirror.result == 'success' || needs.mirror.result == 'skipped') }}
+    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04-arm' }}
+    # private repos get 2-vCPU arm runners (public: 4)
+    timeout-minutes: 300
+    env:
+      # termux/termux-docker:aarch64, pinned by digest (2026-12-06)
+      TERMUX_IMAGE: termux/termux-docker@sha256:cd3f166fad38077285a087a61564a1f69de87afab90312ee81033050a731f69a
+      HAS_TS_OAUTH: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+    steps:
+      - name: Mask the phone's address
+        env:
+          PHONE_HOST: ${{ vars.PHONE_HOST }}
+          PHONE_PORT: ${{ vars.PHONE_PORT || '8022' }}
+          PHONE_USER: ${{ vars.PHONE_USER || 'u' }}
+        run: |
+          # a 1-2 character value would star out every such letter in the log; those are not worth hiding
+          for v in "$PHONE_HOST" "$PHONE_PORT" "$PHONE_USER"; do [ "${#v}" -lt 3 ] || echo "::add-mask::$v"; done
+
+      - name: Checkout ci/ and termux/ (dsh-ci)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout the tree to build (${{ needs.mirror.outputs.sha || inputs.ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.mirror.outputs.sha || inputs.ref }}
+          path: upstream-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check delivery settings
+        if: inputs.deliver
+        env:
+          PHONE_HOST: ${{ vars.PHONE_HOST }}
+          PHONE_SSH_KEY: ${{ secrets.PHONE_SSH_KEY }}
+          PHONE_KNOWN_HOSTS: ${{ secrets.PHONE_KNOWN_HOSTS || vars.PHONE_KNOWN_HOSTS }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          miss=
+          [ -n "$PHONE_HOST" ] || miss="$miss vars.PHONE_HOST"
+          [ -n "$PHONE_SSH_KEY" ] || miss="$miss secrets.PHONE_SSH_KEY"
+          [ -n "$PHONE_KNOWN_HOSTS" ] || miss="$miss PHONE_KNOWN_HOSTS"
+          [ "$HAS_TS_OAUTH" = true ] || [ -n "$TS_AUTHKEY" ] || miss="$miss secrets.TS_OAUTH_CLIENT_ID+TS_OAUTH_SECRET|TS_AUTHKEY"
+          [ -z "$miss" ] || { echo "[ci] FAIL: delivery not configured, missing:$miss (the release is in the dsh-release artifact)"; exit 1; }
+
+      - name: Join the tailnet (OAuth client)
+        if: inputs.deliver && env.HAS_TS_OAUTH == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: ${{ vars.TS_TAGS || 'tag:ci' }}
+          ping: ${{ vars.PHONE_HOST }}
+
+      - name: Join the tailnet (auth key)
+        if: inputs.deliver && env.HAS_TS_OAUTH != 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          tags: ${{ vars.TS_TAGS || 'tag:ci' }}
+          ping: ${{ vars.PHONE_HOST }}
+
+      - name: Prepare the delivery key
+        if: inputs.deliver
+        env:
+          PHONE_SSH_KEY: ${{ secrets.PHONE_SSH_KEY }}
+          PHONE_KNOWN_HOSTS: ${{ secrets.PHONE_KNOWN_HOSTS || vars.PHONE_KNOWN_HOSTS }}
+        run: |
+          (umask 077; printf '%s\n' "$PHONE_SSH_KEY" > "$RUNNER_TEMP/phone_key"; printf '%s\n' "$PHONE_KNOWN_HOSTS" > "$RUNNER_TEMP/phone_known_hosts")
+
+      - name: Build in the Termux aarch64 container
+        env:
+          REF: ${{ needs.mirror.outputs.sha || inputs.ref }}
+          WORK: ${{ runner.temp }}/dsh-ci
+          UPSTREAM_REPO: ${{ github.server_url }}/${{ github.repository }}
+          NODE_VERSION: ${{ vars.NODE_VERSION }}
+          NODE_SHA256: ${{ vars.NODE_SHA256 }}
+          ALLOW_NODE_MISMATCH: ${{ vars.ALLOW_NODE_MISMATCH }}
+          ACCEPT_LINUX_BRANCHES: ${{ vars.ACCEPT_LINUX_BRANCHES }}
+          RUN_SNAPSHOT: ${{ vars.RUN_SNAPSHOT || '1' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DELIVER: ${{ inputs.deliver }}
+          PHONE_HOST: ${{ vars.PHONE_HOST }}
+          PHONE_PORT: ${{ vars.PHONE_PORT || '8022' }}
+          PHONE_USER: ${{ vars.PHONE_USER || 'u' }}
+        run: |
+          [ "$(uname -m)" = aarch64 ] || { echo "[ci] FAIL: runner is $(uname -m), needs arm64"; exit 1; }
+          # tsc takes several GB per build step: two at once only with 4+ vCPU (and their 16 GB)
+          if [ "$(nproc)" -ge 4 ]; then export DSH_GATE_CONCURRENCY=2 TEST_WORKERS=2; else export DSH_GATE_CONCURRENCY=1 TEST_WORKERS=1; fi
+          echo "[ci] $(nproc) vCPU, $(free -g | awk '/Mem:/ {print $2}') GB: build concurrency $DSH_GATE_CONCURRENCY"
+          docker pull -q "$TERMUX_IMAGE"
+          sha12=$(git -C upstream-src rev-parse HEAD | cut -c1-12)
+          # the build's own step markers ("[ci] 4/10 build ...") go to the phone as they appear, so the Portal can show
+          # what the build is doing; best effort, a failed report never fails the build
+          report() {
+            [ "$DELIVER" = true ] || return 0
+            timeout 20 ssh -p "$PHONE_PORT" -i "$RUNNER_TEMP/phone_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/phone_known_hosts" -o ConnectTimeout=10 \
+              "$PHONE_USER@$PHONE_HOST" "progress $sha12 $1" </dev/null >/dev/null 2>&1 || true
+          }
+          report "0/10 container start"
+          set -o pipefail
+          bash ci/run-local.sh "$REF" termux upstream-src 2>&1 | while IFS= read -r line; do
+            printf '%s\n' "$line"
+            if [[ $line =~ ^\[ci\]\ ([0-9]+/[0-9]+\ .*)$ ]]; then report "${BASH_REMATCH[1]}"; fi
+          done
+
+      - name: Upload release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-release
+          path: |
+            ${{ runner.temp }}/dsh-ci/out/dsh-*.tar.zst
+            ${{ runner.temp }}/dsh-ci/out/dsh-*.tar.zst.sha256
+            ${{ runner.temp }}/dsh-ci/out/manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-build-logs
+          path: ${{ runner.temp }}/dsh-ci/out/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Deliver to the phone
+        if: inputs.deliver
+        env:
+          PHONE_HOST: ${{ vars.PHONE_HOST }}
+          WORK: ${{ runner.temp }}/dsh-ci
+          PHONE_PORT: ${{ vars.PHONE_PORT || '8022' }}
+          PHONE_USER: ${{ vars.PHONE_USER || 'u' }}
+        run: |
+          set -euo pipefail
+          out=$WORK/out
+          key=$RUNNER_TEMP/phone_key kh=$RUNNER_TEMP/phone_known_hosts
+          rel=$(jq -r .release_dir "$out/manifest.json"); sha12=${rel%.ci}
+          [[ "$sha12" =~ ^[0-9a-f]{12}$ ]] || { echo "[ci] FAIL: bad release_dir in manifest: $rel"; exit 1; }
+          tarball=$out/dsh-$sha12.tar.zst
+          tsha=$(cut -d' ' -f1 "$tarball.sha256"); bytes=$(stat -c %s "$tarball")
+          [ "$(sha256sum "$tarball" | cut -d' ' -f1)" = "$tsha" ] || { echo "[ci] FAIL: tarball sha256 mismatch"; exit 1; }
+          sshp() {   # retry only connection failures (ssh exit 255); a refusal by the phone fails at once
+            local i rc
+            for i in 1 2 3; do
+              rc=0
+              ssh -p "$PHONE_PORT" -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                -o UserKnownHostsFile="$kh" -o ConnectTimeout=30 -o ServerAliveInterval=15 \
+                "$PHONE_USER@$PHONE_HOST" "$1" < "$2" || rc=$?
+              [ "$rc" = 255 ] || return "$rc"
+              echo "ssh connection failed (try $i/3)"; sleep 10
+            done
+            return 255
+          }
+          echo "[ci] delivering $rel ($bytes bytes, sha256 $tsha) to the phone"
+          sshp "receive $sha12 $tsha $bytes" "$tarball"
+          sshp "receive-manifest $sha12" "$out/manifest.json"
+          echo "[ci] delivered $rel"
+
+      - name: Remove the ssh key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/phone_key" "$RUNNER_TEMP/phone_known_hosts"

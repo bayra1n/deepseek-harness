@@ -1,0 +1,7 @@
+# Upstream vitest suites run on the phone (with link-compat) before a release may go live.
+# These cover what broke on android: session persistence (flock + link), subprocess/terminal (/proc), local fs.
+packages/session/session-persistence-jsonl
+packages/session/session-persistence-sqlite
+packages/subprocess/subprocess-local
+packages/subprocess/subprocess
+packages/fs/fs-local

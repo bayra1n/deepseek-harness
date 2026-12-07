@@ -1,0 +1,13 @@
+diff --git a/scripts/build.ts b/scripts/build.ts
+index da4030c..a8c1d4e 100644
+--- a/scripts/build.ts
++++ b/scripts/build.ts
+@@ -248,7 +248,7 @@ function compileArgs(includeDir: string): string[] {
+   if (process.platform === 'darwin') {
+     return ['-bundle', '-undefined', 'dynamic_lookup', ...args];
+   }
+-  if (process.platform === 'linux') {
++  if (process.platform === 'linux' || process.platform === 'android') {
+     return ['-shared', '-fPIC', '-pthread', ...args];
+   }
+   throw new Error(`unsupported platform for direct build: ${process.platform}`);
